@@ -69,7 +69,7 @@ class CameraxView(
     private var cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private var cameraProvider: ProcessCameraProvider? = null
 
-    private var detector: Detector? = null
+    @Volatile private var detector: Detector? = null
 
     private lateinit var handLandmarkerHelper: HandLandmarkerHelper
 
@@ -119,6 +119,12 @@ class CameraxView(
         frameLayout.addView(overlayView)
 
         // Initialize detection tools
+        createDetectionTools()
+    }
+
+    // Creates a new Detector and HandLandmarkerHelper.
+    // Called when the view is created, and again when the camera screen is reopened.
+    private fun createDetectionTools() {
         detector = Detector(context, this)
         handLandmarkerHelper = HandLandmarkerHelper(
             context = context,
@@ -270,18 +276,38 @@ class CameraxView(
         if (cameraExecutor.isShutdown) {
             cameraExecutor = Executors.newSingleThreadExecutor()
         }
+
+        // The camera screen was reopened after being closed:
+        // recreate Detector + MediaPipe and restart the camera
+        if (detector == null) {
+            createDetectionTools()
+            if (isCameraActive && hasPermissions()) {
+                viewFinder.post { setupCamera() }
+            }
+        }
     }
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
-        cameraExecutor.shutdown()
+        imageAnalyzer?.clearAnalyzer()
         cameraProvider?.unbindAll()
         cameraProvider = null
 
-        detector?.close()
+        val detectorToClose = detector
         detector = null
-        if(::handLandmarkerHelper.isInitialized){
-            handLandmarkerHelper.clearLandmarkers()
+
+        var handHelperToClose: HandLandmarkerHelper? = null
+        if (::handLandmarkerHelper.isInitialized) {
+            handHelperToClose = handLandmarkerHelper
+        }
+
+        // close models on the camera thread so it won't happen during inference
+        if (!cameraExecutor.isShutdown) {
+            cameraExecutor.execute {
+                detectorToClose?.close()
+                handHelperToClose?.clearLandmarkers()
+            }
+            cameraExecutor.shutdown()
         }
     }
 
