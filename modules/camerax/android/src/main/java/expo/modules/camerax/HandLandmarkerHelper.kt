@@ -67,7 +67,7 @@ class HandLandmarkerHelper(
     private var poseTFLite: Interpreter? = null
 
     private val tfliteLock = Any()
-    private var isClosed = false
+    @Volatile private var isClosed = false
 
     // Latest state for live stream
     private var latestHandResult: HandLandmarkerResult? = null
@@ -127,17 +127,21 @@ class HandLandmarkerHelper(
     // ---------------------------------------------------
 
     fun clearLandmarkers() {
+        var oldHand: HandLandmarker? = null
+        var oldPose: PoseLandmarker? = null
         synchronized(tfliteLock) {
             isClosed = true
-            handLandmarker?.close()
+            oldHand = handLandmarker
             handLandmarker = null
-            poseLandmarker?.close()
+            oldPose = poseLandmarker
             poseLandmarker = null
             handTFLite?.close()
             handTFLite = null
             poseTFLite?.close()
             poseTFLite = null
         }
+        oldHand?.close()
+        oldPose?.close()
     }
 
     fun isClose(): Boolean {
@@ -494,11 +498,13 @@ class HandLandmarkerHelper(
     // ==== LIVE STREAM CALLBACKS ====
 
     private fun receiveHandLivestreamResult(result: HandLandmarkerResult, input: MPImage) {
+        if (isClosed) return
         latestHandResult = result
         maybeSendCombinedResult()
     }
 
     private fun receivePoseLivestreamResult(result: PoseLandmarkerResult, input: MPImage) {
+        if (isClosed) return
         latestPoseResult = result
         maybeSendCombinedResult()
     }
@@ -825,6 +831,7 @@ class HandLandmarkerHelper(
 
 
     private fun returnLivestreamError(error: RuntimeException) {
+        if (isClosed) return
         combinedLandmarkerHelperListener?.onError(error.message ?: "An unknown error has occurred")
     }
 
