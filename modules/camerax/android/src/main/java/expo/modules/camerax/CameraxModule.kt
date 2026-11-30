@@ -36,7 +36,7 @@ class CameraxModule : Module() {
                 view.setMaxBowAngle(angle)
             }
 
-            Events("onDetectionResult", "onNoDetection", "onSessionEnd")
+            Events("onDetectionResult", "onNoDetection", "onSessionEnd", "onModelError")
         }
 
         AsyncFunction("getRecentSessions") { userId: String, count: Int ->

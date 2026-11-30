@@ -57,5 +57,6 @@ export type CameraxViewProps = {
   onDetectionResult?: (event: { nativeEvent: any }) => void;
   onNoDetection?: (event: { nativeEvent: any }) => void;
   onSessionEnd?: (event: { nativeEvent: SessionSummaryPayload }) => void;
+  onModelError?: (event: { nativeEvent: { message: string } }) => void;
   style?: StyleProp<ViewStyle>;
 };

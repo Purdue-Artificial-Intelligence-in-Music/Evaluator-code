@@ -421,6 +421,9 @@ const CameraComponent: React.FC<CameraComponentProps> = ({
       setIsLoadingImages(false);
     }
   };
+  const handleModelError = (event: any) => {
+      Alert.alert('Error', event.nativeEvent.message);
+    };
 
   const handleSessionEnd = async (event: any) => {
     const {
@@ -1075,6 +1078,7 @@ const CameraComponent: React.FC<CameraComponentProps> = ({
           detectionEnabled={isDetectionEnabled}
           lensType={lensType}
           onSessionEnd={handleSessionEnd}
+          onModelError={handleModelError}
           /*onCalibrated={handleCalibrated} // Caulibration code, Can be deleted.
           skipCalibration={!showSetupOverlay}*/
           maxBowAngle={maxAngle}

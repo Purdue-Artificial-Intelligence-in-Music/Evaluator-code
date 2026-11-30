@@ -26,6 +26,7 @@ import java.text.SimpleDateFormat
 import java.util.*
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
@@ -57,6 +58,7 @@ class CameraxView(
     private val onDetectionResult by EventDispatcher()
     private val onNoDetection by EventDispatcher()
     private val onSessionEnd by EventDispatcher()
+    private val onModelError by EventDispatcher()
     //private val onCalibrated by EventDispatcher() // Can be deleted.
 
     private val activity get() = requireNotNull(appContext.activityProvider?.currentActivity)
@@ -70,6 +72,7 @@ class CameraxView(
     private var cameraProvider: ProcessCameraProvider? = null
 
     @Volatile private var detector: Detector? = null
+    private var maxBowAngle = 20
 
     private lateinit var handLandmarkerHelper: HandLandmarkerHelper
 
@@ -118,14 +121,20 @@ class CameraxView(
         }
         frameLayout.addView(overlayView)
 
-        // Initialize detection tools
-        createDetectionTools()
+        // Initialize detection tools on the camera thread
+        cameraExecutor.execute { createDetectionTools() }
     }
 
     // Creates a new Detector and HandLandmarkerHelper.
     // Called when the view is created, and again when the camera screen is reopened.
     private fun createDetectionTools() {
-        detector = Detector(context, this)
+        try {
+            detector = Detector(context, this)
+            detector?.setMaxAngle(maxBowAngle)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to load detector model", e)
+            onModelError(mapOf("message" to "Failed to load detector model: ${e.message}"))
+        }
         handLandmarkerHelper = HandLandmarkerHelper(
             context = context,
             runningMode = RunningMode.LIVE_STREAM,
@@ -136,6 +145,9 @@ class CameraxView(
             currentDelegate = HandLandmarkerHelper.DELEGATE_CPU,
             combinedLandmarkerHelperListener = this
         )
+        if (handLandmarkerHelper.handLandmarker == null || handLandmarkerHelper.poseLandmarker == null) {
+            onModelError(mapOf("message" to "Failed to load MediaPipe models"))
+        }
     }
 
     // ===== React Native Props =====
@@ -145,6 +157,7 @@ class CameraxView(
     }
 
     fun setMaxBowAngle(angle: Int) {
+        maxBowAngle = angle
         detector?.setMaxAngle(angle)
     }
 
@@ -253,13 +266,12 @@ class CameraxView(
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         if (cameraExecutor.isShutdown) {
+            val oldExecutor = cameraExecutor
             cameraExecutor = Executors.newSingleThreadExecutor()
-        }
-
-        // The camera screen was reopened after being closed:
-        // recreate Detector + MediaPipe and restart the camera
-        if (detector == null) {
-            createDetectionTools()
+            cameraExecutor.execute {
+                oldExecutor.awaitTermination(5, TimeUnit.SECONDS)
+                createDetectionTools()
+            }
             if (isCameraActive && hasPermissions()) {
                 viewFinder.post { setupCamera() }
             }
@@ -271,24 +283,20 @@ class CameraxView(
         imageAnalyzer?.clearAnalyzer()
         cameraProvider?.unbindAll()
         cameraProvider = null
-
-        val detectorToClose = detector
-        detector = null
-
-        var handHelperToClose: HandLandmarkerHelper? = null
-        if (::handLandmarkerHelper.isInitialized) {
-            handHelperToClose = handLandmarkerHelper
-        }
-
-        // close models on the camera thread so it won't happen during inference
         if (!cameraExecutor.isShutdown) {
-            cameraExecutor.execute {
-                detectorToClose?.close()
-                handHelperToClose?.clearLandmarkers()
-            }
+            cameraExecutor.execute { closeDetectionTools() }
             cameraExecutor.shutdown()
         }
     }
+
+    private fun closeDetectionTools() {
+        detector?.close()
+        detector = null
+        if (::handLandmarkerHelper.isInitialized) {
+            handLandmarkerHelper.clearLandmarkers()
+        }
+    }
+
 
     private fun stopCamera() {
         cameraProvider?.unbindAll()
