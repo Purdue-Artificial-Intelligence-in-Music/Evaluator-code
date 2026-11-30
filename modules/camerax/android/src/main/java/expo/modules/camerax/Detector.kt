@@ -1,6 +1,8 @@
 package expo.modules.camerax
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.os.Build
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -42,8 +44,16 @@ class Detector (
 ){
 
     private var interpreter: Interpreter
-    private var qnnDelegate: QnnDelegate? = null
-    private var tfliteGpu: GpuDelegate? = null
+    // Delegate owned by the active interpreter (QNN or GPU); null on CPU. Closed after the interpreter.
+    private var activeDelegate: AutoCloseable? = null
+    /** Which runtime passed startup validation; for logging and diagnostics. */
+    internal var activeDelegateKind: DelegateKind = DelegateKind.CPU
+        private set
+    // Declared before init so they are ready if initialization ever needs them.
+    // interpreterLock guards interpreter/activeDelegate swaps (runtime CPU fallback, close).
+    private val runtimeGuard = RuntimeOutputGuard()
+    private val interpreterLock = Any()
+    @Volatile private var closed = false
 
     private var tensorWidth = 0
     private var tensorHeight = 0
@@ -144,6 +154,9 @@ class Detector (
 
     companion object {
         private const val TAG = "CheckDel"
+        private const val FORCE_BAD_GPU_PROP = "debug.violin.force_bad_gpu"
+        // Upper bound on waiting for hotplugged cores before priming the CPU runtime.
+        private const val CPU_ONLINE_WAIT_MS = 1000L
         const val DEFAULT_MODEL_ASSET = "try.tflite" // <-- set your model file name here
         private const val INPUT_MEAN = 0f
         private const val INPUT_STANDARD_DEVIATION = 255f
@@ -173,73 +186,254 @@ class Detector (
 
         modelReadyLatch.countDown()
     }
-    private fun createInterpreterWithFallbacks(context: Context): org.tensorflow.lite.Interpreter {
+    // An interpreter plus the delegate it owns, so a rejected candidate can be fully released.
+    private class InterpreterHandle(val interpreter: Interpreter, val delegate: AutoCloseable?) {
+        fun close() {
+            try { interpreter.close() } catch (_: Throwable) {}
+            try { delegate?.close() } catch (_: Throwable) {}
+        }
+    }
+
+    /**
+     * Picks QNN (Qualcomm only) → GPU FP32 → CPU/XNNPACK. Each accelerated interpreter must pass a
+     * startup probe (finite, non-zero, non-constant output that changes with the input), otherwise
+     * it is closed and the next one is tried. See review doc §7.4/§7.5 (task 3P).
+     */
+    private fun createInterpreterWithFallbacks(context: Context): Interpreter {
         // use the correct TFLite FileUtil and cast to ByteBuffer to solve ambiguity
-        val modelBuffer: java.nio.ByteBuffer = org.tensorflow.lite.support.common.FileUtil.loadMappedFile(context, modelAsset)
+        val modelBuffer: ByteBuffer = FileUtil.loadMappedFile(context, modelAsset)
 
-        // 1) Qualcomm NPU (QNN/HTP) attempt
-        val skelDir = tryLoadQnnAndPickSkelDir()
-        if (skelDir != null) {
-            try {
-                val qnnOptions = org.tensorflow.lite.Interpreter.Options()
-                val qOpts = QnnDelegate.Options().apply {
-                    setBackendType(BackendType.HTP_BACKEND)
-                    setSkelLibraryDir(skelDir)
-                }
-                qnnDelegate = QnnDelegate(qOpts)
-                qnnOptions.addDelegate(qnnDelegate)
+        // Build and run the CPU interpreter first. TFLite's cpuinfo (used by XNNPACK and ruy) reads the
+        // CPU topology once per process. On Exynos 9810 the big cores are hotplugged during the GPU
+        // kernel compile; a snapshot taken then is inconsistent and ruy segfaults on the first CPU
+        // inference (null cpuinfo_get_processor() in ruy CpuInfo::Initialize). So take the snapshot
+        // now, with all cores online, and reuse this interpreter as the fallback.
+        val primedCpu = primeCpuRuntime(modelBuffer)
 
-                Log.i(TAG, "Trying Qualcomm QNN delegate...")
-                // Fix 2: Explicitly pass the casted buffer
-                val interp = org.tensorflow.lite.Interpreter(modelBuffer as java.nio.ByteBuffer, qnnOptions)
-                Log.i(TAG, "Successfully using QNN delegate (HTP/NPU)")
-                return interp
-            } catch (t: Throwable) {
-                Log.w(TAG, "QNN delegate failed, cleaning up: ${t.message}")
-                qnnDelegate?.close()
-                qnnDelegate = null
-                // Fall through to next attempt
-            }
+        val candidates = mutableListOf<BackendCandidate<InterpreterHandle>>()
+
+        // 1) Qualcomm NPU (QNN/HTP), only on Qualcomm SoCs. On Exynos the bundled HTP skel
+        //    still loads and the half-failed attempt preceded the broken GPU output.
+        if (isQualcommDevice()) {
+            candidates += BackendCandidate(DelegateKind.QNN, create = { createQnnHandle(modelBuffer) },
+                validate = ::probeOutputs, release = { it.close() })
+        } else {
+            Log.i(TAG, "QNN: skipped, not a Qualcomm SoC (${socDescription()})")
         }
 
-        // 2) GPU attempt — try regardless of CompatibilityList allowlist, since it may
-        //    exclude devices (e.g. A36 / Adreno 710) that actually support the delegate fine.
-        try {
-            val gpuOptions = org.tensorflow.lite.Interpreter.Options()
-            val cl = org.tensorflow.lite.gpu.CompatibilityList()
-            val delegateOptions = if (cl.isDelegateSupportedOnThisDevice) {
-                cl.bestOptionsForThisDevice
-            } else {
-                org.tensorflow.lite.gpu.GpuDelegate.Options()
-            }
-            tfliteGpu = org.tensorflow.lite.gpu.GpuDelegate(delegateOptions)
-            gpuOptions.addDelegate(tfliteGpu)
+        // 2) GPU in full precision (FP16 produced zeros/NaN on Mali-G72). Tried regardless of the
+        //    CompatibilityList allowlist, since it may exclude devices (e.g. A36 / Adreno 710) that work.
+        //    Note: on Mali-G72 (r19p0) the outcome differs between delegate instances with identical
+        //    options (NaN, zeros, input-independent or valid), so the probe below is what decides.
+        candidates += BackendCandidate(DelegateKind.GPU, create = { createGpuHandle(modelBuffer) },
+            validate = { handle ->
+                val result = probeOutputs(handle)
+                if (result.isValid && isForceBadGpuEnabled()) {
+                    OutputValidator.Result.Invalid("forced by $FORCE_BAD_GPU_PROP")
+                } else result
+            },
+            release = { it.close() })
 
-            Log.i(TAG, "Trying TFLite GPU delegate (compat=${cl.isDelegateSupportedOnThisDevice})...")
-            val interp = org.tensorflow.lite.Interpreter(modelBuffer as java.nio.ByteBuffer, gpuOptions)
-            Log.i(TAG, "Successfully using GPU delegate")
-            return interp
+        // 3) CPU reference / last resort: the interpreter primed above, or a new one if priming failed.
+        candidates += BackendCandidate(DelegateKind.CPU,
+            create = { primedCpu?.handle ?: createCpuHandle(modelBuffer) },
+            validate = { handle -> if (handle === primedCpu?.handle) primedCpu.validation else probeOutputs(handle) },
+            release = { it.close() })
+
+        val selected = selectBackend(candidates)
+        val line = selected.summary()
+        if (selected.validation.isValid) Log.i(TAG, line) else Log.w(TAG, line)
+        if (selected.kind != DelegateKind.CPU) primedCpu?.handle?.close()
+
+        activeDelegate = selected.backend.delegate
+        activeDelegateKind = selected.kind
+        return selected.backend.interpreter
+    }
+
+    private class PrimedCpu(val handle: InterpreterHandle, val validation: OutputValidator.Result)
+
+    /** Creates the CPU interpreter and runs the probe on it once every possible CPU is online. Null if that fails. */
+    private fun primeCpuRuntime(modelBuffer: ByteBuffer): PrimedCpu? {
+        val waitStart = SystemClock.uptimeMillis()
+        val allOnline = waitForAllCpusOnline(CPU_ONLINE_WAIT_MS)
+        val waited = SystemClock.uptimeMillis() - waitStart
+        val before = cpuOnlineState()
+        return try {
+            val handle = createCpuHandle(modelBuffer)
+            val validation = probeOutputs(handle)
+            val after = cpuOnlineState()
+            val msg = "CPU runtime primed (waited ${waited}ms, cpus online before=$before after=$after, possible=${readSysCpu("possible")})"
+            if (allOnline && before == after) Log.i(TAG, msg) else Log.w(TAG, "$msg: some cores were offline")
+            PrimedCpu(handle, validation)
         } catch (t: Throwable) {
-            Log.w(TAG, "GPU delegate failed, cleaning up: ${t.message}")
-            tfliteGpu?.close()
-            tfliteGpu = null
+            Log.w(TAG, "CPU priming failed: ${t.message}")
+            null
         }
+    }
 
-        // 3) CPU Fallback
-        val cpuOptions = org.tensorflow.lite.Interpreter.Options()
-        Log.i(TAG, "Falling back to CPU/XNNPACK")
+    // Polls sysfs until online == possible; returns false on timeout (or if sysfs can't be read).
+    private fun waitForAllCpusOnline(timeoutMs: Long): Boolean {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (true) {
+            val possible = readSysCpu("possible")
+            val online = readSysCpu("online")
+            if (possible == null || online == null) return false
+            if (CpuTopology.allPossibleOnline(possible, online)) return true
+            if (SystemClock.uptimeMillis() >= deadline) return false
+            Thread.sleep(5)
+        }
+    }
+
+    private fun cpuOnlineState(): String? = readSysCpu("online")
+
+    private fun readSysCpu(name: String): String? = try {
+        File("/sys/devices/system/cpu/$name").readText().trim()
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun createQnnHandle(modelBuffer: ByteBuffer): InterpreterHandle {
+        val skelDir = tryLoadQnnAndPickSkelDir() ?: throw IllegalStateException("QNN libraries or HTP skel unavailable")
+        val qOpts = QnnDelegate.Options().apply {
+            setBackendType(BackendType.HTP_BACKEND)
+            setSkelLibraryDir(skelDir)
+        }
+        val delegate = QnnDelegate(qOpts)
         try {
-            cpuOptions.setUseXNNPACK(true)
-        } catch (_: Throwable) {}
-        cpuOptions.setNumThreads(4)
+            Log.i(TAG, "Trying Qualcomm QNN delegate...")
+            val interp = Interpreter(modelBuffer, Interpreter.Options().addDelegate(delegate))
+            return InterpreterHandle(interp, delegate)
+        } catch (t: Throwable) {
+            try { delegate.close() } catch (_: Throwable) {}
+            throw t
+        }
+    }
 
-        return org.tensorflow.lite.Interpreter(modelBuffer as java.nio.ByteBuffer, cpuOptions)
+    private fun createGpuHandle(modelBuffer: ByteBuffer): InterpreterHandle {
+        val cl = CompatibilityList()
+        val compat = cl.isDelegateSupportedOnThisDevice
+        val delegateOptions = if (compat) cl.bestOptionsForThisDevice else GpuDelegate.Options()
+        delegateOptions.setPrecisionLossAllowed(false)
+        cl.close()
+        val delegate = GpuDelegate(delegateOptions)
+        try {
+            Log.i(TAG, "Trying TFLite GPU delegate (compat=$compat, precisionLossAllowed=false, " +
+                "thread=${Thread.currentThread().name})...")
+            val interp = Interpreter(modelBuffer, Interpreter.Options().addDelegate(delegate))
+            return InterpreterHandle(interp, delegate)
+        } catch (t: Throwable) {
+            try { delegate.close() } catch (_: Throwable) {}
+            throw t
+        }
+    }
+
+    private fun createCpuHandle(modelBuffer: ByteBuffer): InterpreterHandle {
+        val cpuOptions = Interpreter.Options()
+        try { cpuOptions.setUseXNNPACK(true) } catch (_: Throwable) {}
+        cpuOptions.setNumThreads(4)
+        return InterpreterHandle(Interpreter(modelBuffer, cpuOptions), null)
+    }
+
+    /** Runs two different synthetic inputs through [handle] and validates the outputs. */
+    private fun probeOutputs(handle: InterpreterHandle): OutputValidator.Result {
+        val interp = handle.interpreter
+        val input = interp.getInputTensor(0)
+        if (input.dataType() != DataType.FLOAT32) {
+            return OutputValidator.Result.Invalid("unsupported probe input type ${input.dataType()}")
+        }
+        val count = input.numElements()
+        val t0 = SystemClock.uptimeMillis()
+        // Two deterministic patterns in the 0..1 range the real normalized frames use.
+        val first = runProbe(interp, count) { i -> (i % 255) / 254f }
+        val second = runProbe(interp, count) { i -> ((i * 7 + 101) % 251) / 250f }
+        val result = OutputValidator.validateProbe(first, second)
+        Log.i(TAG, "Probe took ${SystemClock.uptimeMillis() - t0}ms: $result")
+        return result
+    }
+
+    private fun runProbe(interp: Interpreter, count: Int, value: (Int) -> Float): List<FloatArray> {
+        val input = ByteBuffer.allocateDirect(count * 4).order(java.nio.ByteOrder.nativeOrder())
+        for (i in 0 until count) input.putFloat(value(i))
+        input.rewind()
+        val outputs = (0 until interp.outputTensorCount).associateWith { i ->
+            TensorBuffer.createFixedSize(interp.getOutputTensor(i).shape(), OUTPUT_IMAGE_TYPE)
+        }
+        interp.runForMultipleInputsOutputs(arrayOf<Any>(input), outputs.mapValues { it.value.buffer })
+        return (0 until interp.outputTensorCount).map { outputs.getValue(it).floatArray }
+    }
+
+    private fun isQualcommDevice(): Boolean = SocDetector.isQualcomm(
+        socManufacturer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MANUFACTURER else null,
+        hardware = Build.HARDWARE,
+        board = Build.BOARD,
+        boardPlatform = systemProperty("ro.board.platform")
+    )
+
+    private fun socDescription(): String {
+        val soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) "${Build.SOC_MANUFACTURER} ${Build.SOC_MODEL}, " else ""
+        return "${soc}hardware=${Build.HARDWARE}, board=${Build.BOARD}, platform=${systemProperty("ro.board.platform")}"
+    }
+
+    // Debug builds only: `adb shell setprop debug.violin.force_bad_gpu 1` rejects the GPU probe to test CPU fallback.
+    private fun isForceBadGpuEnabled(): Boolean = isDebugPropEnabled(FORCE_BAD_GPU_PROP)
+
+    private fun isDebugPropEnabled(prop: String): Boolean {
+        val debuggable = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        return debuggable && systemProperty(prop) == "1"
+    }
+
+    private fun systemProperty(name: String): String? = try {
+        val clazz = Class.forName("android.os.SystemProperties")
+        (clazz.getMethod("get", String::class.java).invoke(null, name) as? String)?.takeIf { it.isNotEmpty() }
+    } catch (_: Throwable) {
+        null
+    }
+
+    /** True if this frame's accelerated output is usable; switches to CPU after repeated invalid frames. */
+    private fun runtimeGuardAccepts(outputs: List<FloatArray>): Boolean {
+        return when (runtimeGuard.check(outputs)) {
+            RuntimeOutputGuard.Decision.ACCEPT -> true
+            RuntimeOutputGuard.Decision.DROP -> {
+                Log.w(TAG, "Dropping invalid ${activeDelegateKind.label} frame " +
+                    "(${runtimeGuard.consecutiveInvalid} in a row): ${runtimeGuard.lastFailure}")
+                false
+            }
+            RuntimeOutputGuard.Decision.FALLBACK_TO_CPU -> {
+                switchToCpu("${runtimeGuard.consecutiveInvalid} invalid frames in a row, last ${runtimeGuard.lastFailure}")
+                false
+            }
+        }
+    }
+
+    // Called on the inference thread; the next frame then runs on CPU.
+    private fun switchToCpu(reason: String) {
+        val previous = activeDelegateKind
+        val cpu = try {
+            createCpuHandle(FileUtil.loadMappedFile(context, modelAsset))
+        } catch (t: Throwable) {
+            Log.e(TAG, "Runtime fallback to CPU failed, staying on ${previous.label}: ${t.message}")
+            return
+        }
+        synchronized(interpreterLock) {
+            if (closed) { cpu.close(); return }
+            val oldInterpreter = interpreter
+            val oldDelegate = activeDelegate
+            interpreter = cpu.interpreter
+            activeDelegate = null
+            activeDelegateKind = DelegateKind.CPU
+            try { oldInterpreter.close() } catch (_: Throwable) {}
+            try { oldDelegate?.close() } catch (_: Throwable) {}
+        }
+        Log.w(TAG, "Active delegate: ${DelegateKind.CPU.label} (runtime fallback from ${previous.label}: $reason)")
     }
 
     fun close() {
-        try { interpreter.close() } catch (_: Throwable) {}
-        try { tfliteGpu?.close() } catch (_: Throwable) {}
-        try { qnnDelegate?.close() } catch (_: Throwable) {}
+        synchronized(interpreterLock) {
+            closed = true
+            try { interpreter.close() } catch (_: Throwable) {}
+            try { activeDelegate?.close() } catch (_: Throwable) {}
+            activeDelegate = null
+        }
     }
     data class YoloResults(
         var bowResults: MutableList<Point>?,
@@ -284,6 +478,12 @@ class Detector (
 
         val outputs = outputBuffers.mapValues { (i, buffer) ->
             OutputTensor(interpreter.getOutputTensor(i).shape(), buffer.floatArray)
+        }
+        // Accelerated delegates passed the startup probe on the creating thread; keep checking on
+        // the camera thread. Invalid output is never parsed, so it can't become fake boxes.
+        if (activeDelegateKind != DelegateKind.CPU && !runtimeGuardAccepts(outputs.values.map { it.data })) {
+            listener?.noDetect()
+            return results
         }
         val detection = try {
             parser.parse(outputs, plan.letterbox)
