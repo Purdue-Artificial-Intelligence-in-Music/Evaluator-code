@@ -24,9 +24,9 @@ import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.*
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
+//import java.util.concurrent.ExecutorService
+//import java.util.concurrent.Executors
+//import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
@@ -68,7 +68,9 @@ class CameraxView(
     private var preview: Preview? = null
     private var imageAnalyzer: ImageAnalysis? = null
     private val viewFinder: PreviewView = PreviewView(context)
-    private var cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    //private var cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val detectionLifecycle = DetectionLifecycle({ createDetectionTools() }, { closeDetectionTools() })
+    private val cameraExecutor get() = detectionLifecycle.executor
     private var cameraProvider: ProcessCameraProvider? = null
 
     @Volatile private var detector: Detector? = null
@@ -122,7 +124,8 @@ class CameraxView(
         frameLayout.addView(overlayView)
 
         // Initialize detection tools on the camera thread
-        cameraExecutor.execute { createDetectionTools() }
+        //cameraExecutor.execute { createDetectionTools() }
+        detectionLifecycle.start()
     }
 
     // Creates a new Detector and HandLandmarkerHelper.
@@ -265,16 +268,8 @@ class CameraxView(
     // ===== Lifecycle =====
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        if (cameraExecutor.isShutdown) {
-            val oldExecutor = cameraExecutor
-            cameraExecutor = Executors.newSingleThreadExecutor()
-            cameraExecutor.execute {
-                oldExecutor.awaitTermination(5, TimeUnit.SECONDS)
-                createDetectionTools()
-            }
-            if (isCameraActive && hasPermissions()) {
-                viewFinder.post { setupCamera() }
-            }
+        if (detectionLifecycle.restart() && isCameraActive && hasPermissions()) {
+            viewFinder.post { setupCamera() }
         }
     }
 
@@ -283,10 +278,7 @@ class CameraxView(
         imageAnalyzer?.clearAnalyzer()
         cameraProvider?.unbindAll()
         cameraProvider = null
-        if (!cameraExecutor.isShutdown) {
-            cameraExecutor.execute { closeDetectionTools() }
-            cameraExecutor.shutdown()
-        }
+        detectionLifecycle.stop()
     }
 
     private fun closeDetectionTools() {
